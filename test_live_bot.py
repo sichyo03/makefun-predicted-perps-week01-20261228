@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -233,6 +234,128 @@ class FetchMarketRetryTest(unittest.TestCase):
             live_bot.fetch_market(opener=opener, sleeper=sleeps.append)
         self.assertEqual(len(opener.requests), 4)
         self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+
+
+class FetchMarketCurlTest(unittest.TestCase):
+    """metaAndAssetCtxs goes through curl first, urllib as fallback.
+
+    The ~72KB response repeatedly truncated through urllib
+    (IncompleteRead) while curl fetched it intact, so curl is primary.
+    No network and no real subprocess: the runner is a mock and the
+    fallback opener is scripted.
+    """
+
+    PAYLOAD = FetchMarketRetryTest.PAYLOAD
+    EXPECTED_COMMAND = [
+        "curl", "-sS", "--compressed", "-m", "30",
+        "-X", "POST", "https://api.hyperliquid.xyz/info",
+        "-H", "content-type:application/json",
+        "-d", '{"type":"metaAndAssetCtxs"}',
+    ]
+
+    def completed(self, returncode=0, stdout="", stderr=""):
+        return subprocess.CompletedProcess(
+            self.EXPECTED_COMMAND, returncode, stdout=stdout, stderr=stderr)
+
+    def test_curl_success_never_touches_urllib(self):
+        runner = mock.Mock(return_value=self.completed(
+            stdout=json.dumps(self.PAYLOAD)))
+        opener = ScriptedOpener([])  # any urllib call would blow up
+        sleeps = []
+        market = live_bot.fetch_market(
+            opener=opener, sleeper=sleeps.append, runner=runner)
+        self.assertEqual(set(market), {"BTC"})
+        self.assertAlmostEqual(market["BTC"]["ret24"], 0.10)
+        self.assertEqual(market["BTC"]["mark"], 110.0)
+        runner.assert_called_once_with(
+            self.EXPECTED_COMMAND, capture_output=True, text=True,
+            timeout=live_bot.CURL_SUBPROCESS_TIMEOUT, check=False)
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(sleeps, [])
+
+    def test_default_runner_is_subprocess_run(self):
+        # The live call passes no opener/runner: curl must be primary.
+        with mock.patch.object(
+                live_bot.subprocess, "run",
+                return_value=self.completed(
+                    stdout=json.dumps(self.PAYLOAD))) as run:
+            market = live_bot.fetch_market(sleeper=lambda _s: None)
+        self.assertEqual(set(market), {"BTC"})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], self.EXPECTED_COMMAND)
+
+    def test_curl_failure_falls_back_to_urllib_same_attempt(self):
+        failures = {
+            "nonzero exit": mock.Mock(return_value=self.completed(
+                returncode=28, stderr="curl: (28) Operation timed out")),
+            "subprocess timeout": mock.Mock(side_effect=(
+                subprocess.TimeoutExpired(self.EXPECTED_COMMAND, 35))),
+            "curl missing": mock.Mock(
+                side_effect=FileNotFoundError("curl")),
+            "invalid json": mock.Mock(return_value=self.completed(
+                stdout='[{"universe": [')),
+            "empty output": mock.Mock(return_value=self.completed()),
+            "wrong shape": mock.Mock(return_value=self.completed(
+                stdout=json.dumps({"error": "rate limited"}))),
+        }
+        for label, runner in failures.items():
+            with self.subTest(label=label):
+                opener = ScriptedOpener([json_response(self.PAYLOAD)])
+                sleeps = []
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    market = live_bot.fetch_market(
+                        opener=opener, sleeper=sleeps.append, runner=runner)
+                self.assertEqual(set(market), {"BTC"})
+                self.assertEqual(runner.call_count, 1)
+                self.assertEqual(len(opener.requests), 1)
+                # Fallback happens inside the same attempt: no backoff.
+                self.assertEqual(sleeps, [])
+                self.assertIn("falling back to urllib", out.getvalue())
+
+    def test_fallback_429_keeps_longer_backoff_and_retries_curl(self):
+        # curl fails, the urllib fallback surfaces HTTP 429: the retry
+        # waits 5s (rate-limit backoff) and tries curl again first.
+        runner = mock.Mock(side_effect=[
+            self.completed(returncode=7, stderr="curl: (7) connect fail"),
+            self.completed(stdout=json.dumps(self.PAYLOAD)),
+        ])
+        opener = ScriptedOpener([http_error(429)])
+        sleeps = []
+        market = live_bot.fetch_market(
+            opener=opener, sleeper=sleeps.append, runner=runner)
+        self.assertEqual(set(market), {"BTC"})
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(sleeps, [5.0])
+
+    def test_retry_budget_is_four_attempts_across_both_transports(self):
+        # curl fails every time and the fallback keeps truncating: 4
+        # attempts total (4 curl + 4 urllib), never 4 per transport.
+        runner = mock.Mock(return_value=self.completed(
+            returncode=56, stderr="curl: (56) Recv failure"))
+        opener = ScriptedOpener([
+            FakeResponse(read_error=http.client.IncompleteRead(b"[")),
+        ] * 4)
+        sleeps = []
+        with self.assertRaises(http.client.IncompleteRead):
+            live_bot.fetch_market(
+                opener=opener, sleeper=sleeps.append, runner=runner)
+        self.assertEqual(runner.call_count, 4)
+        self.assertEqual(len(opener.requests), 4)
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+
+    def test_fallback_429_gives_up_after_four_attempts(self):
+        runner = mock.Mock(return_value=self.completed(
+            stdout="Too Many Requests"))
+        opener = ScriptedOpener([http_error(429)] * 4)
+        sleeps = []
+        with self.assertRaises(urllib.error.HTTPError):
+            live_bot.fetch_market(
+                opener=opener, sleeper=sleeps.append, runner=runner)
+        self.assertEqual(runner.call_count, 4)
+        self.assertEqual(len(opener.requests), 4)
+        self.assertEqual(sleeps, [5.0, 10.0, 20.0])
 
 
 class _StubClient:

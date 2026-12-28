@@ -19,7 +19,13 @@ requests (predicted.gg GETs and the
 Hyperliquid ``metaAndAssetCtxs`` info query) are retried up to 4 attempts
 with 1/2/4s backoff on connection/timeout/truncated-body errors and HTTP
 5xx, and with a longer 5/10/20s backoff on HTTP 429, so a momentary drop
-or rate limit does not fail the whole tick.
+or rate limit does not fail the whole tick. The ``metaAndAssetCtxs``
+response (~72KB) repeatedly arrived truncated through urllib
+(``IncompleteRead``) while curl fetched it intact, so that query goes
+through curl first and falls back to urllib within the same attempt when
+curl fails, times out, or returns output that is not valid
+``metaAndAssetCtxs`` JSON; the 4-attempt budget covers both transports
+together, never 4 attempts each.
 
 Required environment:
   PREDICTED_API_KEY  Bearer token for https://api.predicted.gg
@@ -37,6 +43,7 @@ import argparse
 import http.client
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -246,8 +253,72 @@ class PredictedClient:
         return self._request("POST", "/v1/orders", payload)
 
 
-def fetch_market(opener=None, sleeper=None) -> dict:
-    """Return {name: {ret24, funding, vol, mark}} from Hyperliquid info."""
+class _CurlFetchError(Exception):
+    """curl could not deliver a usable metaAndAssetCtxs payload."""
+
+
+# Exact curl invocation for the primary metaAndAssetCtxs fetch. curl's
+# own -m 30 caps the transfer; the subprocess timeout sits a few seconds
+# above it so curl normally reports its own failure first.
+CURL_META_COMMAND = [
+    "curl", "-sS", "--compressed", "-m", "30",
+    "-X", "POST", HYPERLIQUID_INFO,
+    "-H", "content-type:application/json",
+    "-d", '{"type":"metaAndAssetCtxs"}',
+]
+CURL_SUBPROCESS_TIMEOUT = HTTP_TIMEOUT + 5
+
+
+def _validate_meta_ctxs(payload):
+    """Return ``(meta, ctxs)`` or raise ValueError on a wrong shape."""
+    if (not isinstance(payload, (list, tuple)) or len(payload) != 2
+            or not isinstance(payload[0], dict)
+            or not isinstance(payload[1], list)):
+        raise ValueError(
+            f"unexpected metaAndAssetCtxs shape: {type(payload).__name__}")
+    return payload[0], payload[1]
+
+
+def _fetch_meta_ctxs_via_curl(runner):
+    """One metaAndAssetCtxs fetch through curl; raise on any failure.
+
+    A non-zero exit, a subprocess timeout/error, empty or non-JSON
+    stdout, and JSON of the wrong shape (e.g. an HTTP error body, since
+    the command carries no --fail flag) all raise, so the caller can
+    fall back to urllib in the same attempt. An HTTP 429 therefore
+    surfaces through the fallback's HTTPError and still gets the longer
+    rate-limit backoff.
+    """
+    try:
+        result = runner(CURL_META_COMMAND, capture_output=True, text=True,
+                        timeout=CURL_SUBPROCESS_TIMEOUT, check=False)
+    except Exception as exc:  # timeout, curl missing, spawn failure...
+        raise _CurlFetchError(f"{type(exc).__name__}: {exc}") from exc
+    if result.returncode != 0:
+        stderr = " ".join(str(result.stderr or "").split())[:200]
+        raise _CurlFetchError(
+            f"curl exited {result.returncode}"
+            + (f": {stderr}" if stderr else ""))
+    stdout = result.stdout
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError) as exc:
+        raise _CurlFetchError(f"curl output is not valid JSON ({exc})") \
+            from exc
+    try:
+        return _validate_meta_ctxs(payload)
+    except ValueError as exc:
+        raise _CurlFetchError(str(exc)) from exc
+
+
+def _fetch_meta_ctxs_via_urllib(opener):
+    """One metaAndAssetCtxs fetch through urllib (no retry of its own).
+
+    Retrying lives in fetch_market's outer loop so the curl primary and
+    this fallback share a single 4-attempt budget.
+    """
     payload = json.dumps({"type": "metaAndAssetCtxs"}).encode()
 
     def build_request():
@@ -258,9 +329,48 @@ def fetch_market(opener=None, sleeper=None) -> dict:
     # The info endpoint is queried over POST, but metaAndAssetCtxs is a
     # read-only query — it places nothing — so it retries like a GET.
     # (This is the call that died on IncompleteRead/RemoteDisconnected.)
-    meta, ctxs = _read_json(build_request,
-                            label="Hyperliquid metaAndAssetCtxs",
-                            retry=True, opener=opener, sleeper=sleeper)
+    return _validate_meta_ctxs(_read_json(
+        build_request, label="Hyperliquid metaAndAssetCtxs",
+        retry=False, opener=opener))
+
+
+def fetch_market(opener=None, sleeper=None, runner=None) -> dict:
+    """Return {name: {ret24, funding, vol, mark}} from Hyperliquid info.
+
+    Each attempt tries curl first (``runner`` defaults to
+    ``subprocess.run``) and falls back to urllib when curl fails, times
+    out, or returns invalid output. The whole fetch is retried up to
+    GET_MAX_ATTEMPTS attempts total — curl and fallback together, not
+    per transport — with the usual 1/2/4s backoff, or 5/10/20s when the
+    fallback surfaces HTTP 429. Injecting ``opener`` without ``runner``
+    keeps the offline urllib-only path the unit tests script; the live
+    call passes neither and gets curl primary plus urllib fallback.
+    """
+    if sleeper is None:
+        sleeper = time.sleep
+    use_curl = runner is not None or opener is None
+    if runner is None:
+        runner = subprocess.run
+    meta = ctxs = None
+    for attempt in range(1, GET_MAX_ATTEMPTS + 1):
+        try:
+            if use_curl:
+                try:
+                    meta, ctxs = _fetch_meta_ctxs_via_curl(runner)
+                    break
+                except _CurlFetchError as curl_exc:
+                    log(f"Hyperliquid metaAndAssetCtxs via curl failed "
+                        f"({curl_exc}); falling back to urllib")
+            meta, ctxs = _fetch_meta_ctxs_via_urllib(opener)
+            break
+        except Exception as exc:
+            if attempt >= GET_MAX_ATTEMPTS or not is_retryable_error(exc):
+                raise
+            delay = _retry_delay(exc, attempt)
+            log(f"Hyperliquid metaAndAssetCtxs attempt "
+                f"{attempt}/{GET_MAX_ATTEMPTS} failed "
+                f"({type(exc).__name__}: {exc}); retrying in {delay:g}s")
+            sleeper(delay)
 
     market = {}
     for asset, ctx in zip(meta.get("universe", []), ctxs):
