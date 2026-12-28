@@ -3,9 +3,12 @@
 Trades only Hyperliquid perps (``<BASE>-PERP.HYPERLIQUID``, asset_class
 ``crypto``) on predicted.gg paper equity. Every order carries a
 ``mf1.<COMMIT8>.<counter>`` client_order_id tag; the counter is persisted in
-the state file and incremented *before* each POST, and a POST is never
-blind-retried — if the connection drops, the order list is checked for the
-tag before deciding anything.
+the state file and incremented *before* each POST, and an order POST is
+never blind-retried — if the connection drops, the order list is checked
+for the tag before deciding anything. Read-only requests (predicted.gg
+GETs and the Hyperliquid ``metaAndAssetCtxs`` info query) are retried up
+to 4 attempts with 1/2/4s backoff on connection/timeout/truncated-body
+errors and HTTP 5xx, so a momentary drop does not fail the whole tick.
 
 Required environment:
   PREDICTED_API_KEY  Bearer token for https://api.predicted.gg
@@ -20,6 +23,7 @@ Usage: python3 live_bot.py [--once] [--dry-run]
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -36,6 +40,10 @@ TICK_SECONDS = 300
 MAX_SLICE_NOTIONAL = 20_000.0   # per-order cap; also under the 25% equity cap
 DRIFT_BAND = 0.08               # rebalance a name when drift > 8% of basis
 HTTP_TIMEOUT = 30
+# Read-only requests only: 4 attempts total, sleeping 1s, 2s, then 4s
+# between them. Order POSTs never use this (see Bot._send_order).
+GET_MAX_ATTEMPTS = 4
+GET_RETRY_DELAYS = (1.0, 2.0, 4.0)
 
 
 def log(message: str) -> None:
@@ -51,19 +59,77 @@ def name_for(symbol: str) -> str:
     return symbol.split("-PERP.")[0]
 
 
+def is_retryable_error(exc: BaseException) -> bool:
+    """True for transient read failures worth retrying a GET for.
+
+    Connection drops (including ``RemoteDisconnected``), timeouts,
+    truncated bodies (``http.client.IncompleteRead``) and HTTP 5xx are
+    retryable. HTTP 4xx is a real answer from the server — retrying the
+    identical request would only repeat it — and unrelated errors
+    (bad JSON, programming errors) are not retried either.
+    """
+    # HTTPError is a URLError subclass, so it must be classified first.
+    if isinstance(exc, urllib.error.HTTPError):
+        return 500 <= exc.code < 600
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    # IncompleteRead/RemoteDisconnected/BadStatusLine are HTTPExceptions;
+    # ConnectionError/TimeoutError/socket and TLS errors are OSErrors.
+    return isinstance(exc, (http.client.HTTPException, OSError))
+
+
+def _read_json(build_request, *, label: str, retry: bool,
+               opener=None, sleeper=None):
+    """Run one JSON request, retrying transient failures if ``retry``.
+
+    ``build_request`` is called fresh for every attempt so no half-used
+    Request object is replayed. The whole exchange — connect, read and
+    decode — sits inside the try, because a dropped connection often
+    surfaces only while reading the body (IncompleteRead), not on open.
+    ``opener``/``sleeper`` are injectable for offline tests.
+    """
+    if opener is None:
+        opener = urllib.request.urlopen
+    if sleeper is None:
+        sleeper = time.sleep
+    attempts = GET_MAX_ATTEMPTS if retry else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            with opener(build_request(), timeout=HTTP_TIMEOUT) as resp:
+                return json.loads(resp.read().decode())
+        except Exception as exc:
+            if attempt >= attempts or not is_retryable_error(exc):
+                raise
+            delay = GET_RETRY_DELAYS[attempt - 1]
+            log(f"{label} attempt {attempt}/{attempts} failed "
+                f"({type(exc).__name__}: {exc}); retrying in {delay:g}s")
+            sleeper(delay)
+    raise AssertionError("unreachable: retry loop always returns or raises")
+
+
 class PredictedClient:
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, opener=None, sleeper=None) -> None:
         self._headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        self._opener = opener
+        self._sleeper = sleeper
 
     def _request(self, method: str, path: str, payload: dict | None = None):
         data = json.dumps(payload).encode() if payload is not None else None
-        request = urllib.request.Request(
-            API_BASE + path, data=data, headers=self._headers, method=method)
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
-            return json.loads(resp.read().decode())
+
+        def build_request():
+            return urllib.request.Request(
+                API_BASE + path, data=data, headers=self._headers,
+                method=method)
+
+        # Only GETs retry. A POST here places an order: it gets exactly
+        # one attempt, and Bot._send_order resolves a dropped connection
+        # by looking the order tag up in the (retried) order list.
+        return _read_json(build_request, label=f"{method} {path}",
+                          retry=(method == "GET"),
+                          opener=self._opener, sleeper=self._sleeper)
 
     def account(self) -> dict:
         return self._request("GET", "/v1/account")
@@ -78,14 +144,21 @@ class PredictedClient:
         return self._request("POST", "/v1/orders", payload)
 
 
-def fetch_market() -> dict:
+def fetch_market(opener=None, sleeper=None) -> dict:
     """Return {name: {ret24, funding, vol, mark}} from Hyperliquid info."""
     payload = json.dumps({"type": "metaAndAssetCtxs"}).encode()
-    request = urllib.request.Request(
-        HYPERLIQUID_INFO, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
-        meta, ctxs = json.loads(resp.read().decode())
+
+    def build_request():
+        return urllib.request.Request(
+            HYPERLIQUID_INFO, data=payload,
+            headers={"Content-Type": "application/json"}, method="POST")
+
+    # The info endpoint is queried over POST, but metaAndAssetCtxs is a
+    # read-only query — it places nothing — so it retries like a GET.
+    # (This is the call that died on IncompleteRead/RemoteDisconnected.)
+    meta, ctxs = _read_json(build_request,
+                            label="Hyperliquid metaAndAssetCtxs",
+                            retry=True, opener=opener, sleeper=sleeper)
 
     market = {}
     for asset, ctx in zip(meta.get("universe", []), ctxs):
@@ -193,8 +266,16 @@ class Bot:
 
         try:
             result = self.client.post_order(payload)
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-            # Never blind-retry: the order may have landed. Look for the tag.
+        except urllib.error.HTTPError as exc:
+            # HTTPError subclasses URLError, so this must come first: a
+            # status answer means the server decided, unlike a drop.
+            log(f"POST {tag} rejected: HTTP {exc.code}")
+            return False
+        except (urllib.error.URLError, http.client.HTTPException,
+                OSError) as exc:
+            # Never blind-retry: the order may have landed (a truncated
+            # response body raises IncompleteRead after the server acted).
+            # Look for the tag in the order list, whose GET now retries.
             log(f"POST {tag} connection error ({exc}); checking order list")
             try:
                 landed = any(o.get("client_order_id") == tag
@@ -205,9 +286,6 @@ class Bot:
             log(f"POST {tag} {'landed' if landed else 'not found'}; "
                 "not retrying")
             return landed
-        except urllib.error.HTTPError as exc:
-            log(f"POST {tag} rejected: HTTP {exc.code}")
-            return False
 
         log(f"order {tag} {side} {symbol_for(name)} "
             f"notional=${notional:,.2f} -> {result.get('status', result)}")
