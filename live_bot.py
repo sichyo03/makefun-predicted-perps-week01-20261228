@@ -1,0 +1,448 @@
+"""Live runner for the Predicted Perps Week 01 entry.
+
+Trades only Hyperliquid perps (``<BASE>-PERP.HYPERLIQUID``, asset_class
+``crypto``) on predicted.gg paper equity. Every order carries a
+``mf1.<COMMIT8>.<counter>`` client_order_id tag; the counter is persisted in
+the state file and incremented *before* each POST, and a POST is never
+blind-retried — if the connection drops, the order list is checked for the
+tag before deciding anything.
+
+Required environment:
+  PREDICTED_API_KEY  Bearer token for https://api.predicted.gg
+  COMMIT8            8-character commit prefix used in order tags
+Optional environment:
+  STATE_PATH         state JSON path (default ./state.json)
+  HEARTBEAT_PATH     heartbeat file path (default ./heartbeat.txt)
+
+Usage: python3 live_bot.py [--once] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+import strategy
+
+API_BASE = "https://api.predicted.gg"
+HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
+TICK_SECONDS = 300
+MAX_SLICE_NOTIONAL = 20_000.0   # per-order cap; also under the 25% equity cap
+DRIFT_BAND = 0.08               # rebalance a name when drift > 8% of basis
+HTTP_TIMEOUT = 30
+
+
+def log(message: str) -> None:
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{stamp}] {message}", flush=True)
+
+
+def symbol_for(name: str) -> str:
+    return f"{name}-PERP.HYPERLIQUID"
+
+
+def name_for(symbol: str) -> str:
+    return symbol.split("-PERP.")[0]
+
+
+class PredictedClient:
+    def __init__(self, api_key: str) -> None:
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _request(self, method: str, path: str, payload: dict | None = None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(
+            API_BASE + path, data=data, headers=self._headers, method=method)
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
+            return json.loads(resp.read().decode())
+
+    def account(self) -> dict:
+        return self._request("GET", "/v1/account")
+
+    def positions(self) -> list:
+        return self._request("GET", "/v1/positions").get("items", [])
+
+    def orders(self) -> list:
+        return self._request("GET", "/v1/orders").get("items", [])
+
+    def post_order(self, payload: dict) -> dict:
+        return self._request("POST", "/v1/orders", payload)
+
+
+def fetch_market() -> dict:
+    """Return {name: {ret24, funding, vol, mark}} from Hyperliquid info."""
+    payload = json.dumps({"type": "metaAndAssetCtxs"}).encode()
+    request = urllib.request.Request(
+        HYPERLIQUID_INFO, data=payload,
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
+        meta, ctxs = json.loads(resp.read().decode())
+
+    market = {}
+    for asset, ctx in zip(meta.get("universe", []), ctxs):
+        name = asset.get("name")
+        if name not in strategy.UNIVERSE:
+            continue
+        try:
+            mark = float(ctx["markPx"])
+            prev_day = float(ctx["prevDayPx"])
+            funding = float(ctx.get("funding", 0.0))
+            vol = float(ctx.get("dayNtlVlm", 0.0))
+        except (TypeError, ValueError, KeyError):
+            continue
+        if mark <= 0 or prev_day <= 0:
+            continue
+        market[name] = {
+            "ret24": mark / prev_day - 1.0,
+            "funding": funding,
+            "vol": vol,
+            "mark": mark,
+        }
+    return market
+
+
+class Bot:
+    def __init__(self, client: PredictedClient, commit8: str,
+                 state_path: str, heartbeat_path: str,
+                 dry_run: bool = False) -> None:
+        self.client = client
+        self.commit8 = commit8
+        self.state_path = state_path
+        self.heartbeat_path = heartbeat_path
+        self.dry_run = dry_run
+        self.state = self._load_state()
+
+    # -- state -------------------------------------------------------------
+    def _load_state(self) -> dict:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as handle:
+                state = json.load(handle)
+        except (OSError, ValueError):
+            state = {}
+        state.setdefault("counter", 0)
+        state.setdefault("entries", {})       # name -> {price, side}
+        # name -> ISO expiry of the 6h stop/take-profit cooldown
+        if not isinstance(state.get("cooldowns"), dict):
+            state["cooldowns"] = {}
+        state.setdefault("day_key", None)
+        state.setdefault("day_start_equity", None)
+        state.setdefault("day_guard_key", None)
+        state.setdefault("week_locked", False)
+        return state
+
+    def _save_state(self) -> None:
+        tmp_path = self.state_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(self.state, handle, indent=2, sort_keys=True)
+        os.replace(tmp_path, self.state_path)
+
+    def _heartbeat(self, note: str) -> None:
+        stamp = datetime.now(timezone.utc).isoformat()
+        try:
+            with open(self.heartbeat_path, "w", encoding="utf-8") as handle:
+                handle.write(f"{stamp} {note}\n")
+        except OSError as exc:
+            log(f"heartbeat write failed: {exc}")
+
+    # -- orders ------------------------------------------------------------
+    def _next_tag(self) -> str:
+        """Persist-and-increment the counter before any POST uses the tag."""
+        self.state["counter"] = int(self.state["counter"]) + 1
+        self._save_state()
+        return f"mf1.{self.commit8}.{self.state['counter']}"
+
+    def _send_order(self, name: str, side: str, notional: float,
+                    mark: float, exact_qty: float | None = None) -> bool:
+        """Send one sliced market order. Returns False to stop this tick.
+
+        Buys are sized by notional (open/add long, close short). Sells are
+        sized by qty (open/add short, close long); a full long close passes
+        the exact position qty.
+        """
+        if self.dry_run:
+            qty_note = (f" qty={exact_qty:.6f}" if exact_qty is not None
+                        else f" qty~{notional / mark:.6f}" if side == "sell"
+                        else "")
+            log(f"DRY-RUN {side} {symbol_for(name)} "
+                f"notional=${notional:,.2f}{qty_note}")
+            return True
+
+        tag = self._next_tag()
+        payload = {
+            "symbol": symbol_for(name),
+            "asset_class": "crypto",
+            "side": side,
+            "type": "market",
+            "time_in_force": "gtc",
+            "client_order_id": tag,
+        }
+        if side == "buy":
+            payload["notional"] = f"{notional:.2f}"
+        else:
+            qty = exact_qty if exact_qty is not None else notional / mark
+            payload["qty"] = f"{qty:.6f}"
+
+        try:
+            result = self.client.post_order(payload)
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+            # Never blind-retry: the order may have landed. Look for the tag.
+            log(f"POST {tag} connection error ({exc}); checking order list")
+            try:
+                landed = any(o.get("client_order_id") == tag
+                             for o in self.client.orders())
+            except Exception as check_exc:  # noqa: BLE001 - report, don't crash
+                log(f"order check failed ({check_exc}); stopping tick orders")
+                return False
+            log(f"POST {tag} {'landed' if landed else 'not found'}; "
+                "not retrying")
+            return landed
+        except urllib.error.HTTPError as exc:
+            log(f"POST {tag} rejected: HTTP {exc.code}")
+            return False
+
+        log(f"order {tag} {side} {symbol_for(name)} "
+            f"notional=${notional:,.2f} -> {result.get('status', result)}")
+        return True
+
+    def _trade_toward(self, name: str, current: float, target: float,
+                      mark: float, current_qty: float) -> bool:
+        """Move one name from current signed notional toward target.
+
+        Reduction/close slices go first, then open/add slices. Each slice is
+        at most MAX_SLICE_NOTIONAL. Returns False if the tick should stop.
+        """
+        delta = target - current
+        if abs(delta) < 1.0:
+            return True
+
+        # Phase 1: shrink toward zero (close or reduce).
+        reduce_amount = 0.0
+        if current != 0 and (delta > 0) != (current > 0):
+            reduce_amount = min(abs(delta), abs(current))
+        remaining_qty = abs(current_qty)
+        left = reduce_amount
+        while left > 0.01:
+            slice_notional = min(left, MAX_SLICE_NOTIONAL)
+            is_final_slice = slice_notional >= left - 0.01
+            closing_fully = is_final_slice and target == 0
+            if current > 0:  # sell to close/reduce a long
+                exact = remaining_qty if closing_fully else None
+                if not self._send_order(name, "sell", slice_notional, mark,
+                                        exact_qty=exact):
+                    return False
+                remaining_qty -= (exact if exact is not None
+                                  else slice_notional / mark)
+            else:            # buy to close/reduce a short
+                if not self._send_order(name, "buy", slice_notional, mark):
+                    return False
+            left -= slice_notional
+
+        # Phase 2: open or add in the target direction.
+        open_amount = abs(delta) - reduce_amount
+        if open_amount <= 0.01 or target == 0:
+            return True
+        side = "buy" if target > 0 else "sell"
+        left = open_amount
+        while left > 0.01:
+            slice_notional = min(left, MAX_SLICE_NOTIONAL)
+            if not self._send_order(name, side, slice_notional, mark):
+                return False
+            left -= slice_notional
+        self._record_entry(name, current, target, mark)
+        return True
+
+    def _record_entry(self, name: str, current: float, target: float,
+                      mark: float) -> None:
+        entries = self.state["entries"]
+        if target == 0:
+            entries.pop(name, None)
+        elif current == 0 or (current > 0) != (target > 0):
+            entries[name] = {"price": mark,
+                             "side": "long" if target > 0 else "short"}
+        elif name in entries:
+            # Adding in the same direction: notional-weighted average entry.
+            old_price = float(entries[name]["price"])
+            added = abs(target) - abs(current)
+            if added > 0 and abs(target) > 0:
+                entries[name]["price"] = (
+                    (old_price * abs(current) + mark * added) / abs(target))
+        else:
+            entries[name] = {"price": mark,
+                             "side": "long" if target > 0 else "short"}
+        self._save_state()
+
+    # -- tick --------------------------------------------------------------
+    def tick(self) -> None:
+        now = datetime.now(timezone.utc)
+        self._heartbeat("tick start")
+
+        account = self.client.account()
+        equity = float(account.get("equity", 0.0))
+        market = fetch_market()
+        positions = {}
+        for item in self.client.positions():
+            name = name_for(str(item.get("symbol", "")))
+            qty = float(item.get("qty", 0.0))
+            if qty != 0 and name in market:
+                positions[name] = {"qty": qty,
+                                   "notional": qty * market[name]["mark"]}
+
+        # Daily bookkeeping (UTC day).
+        day_key = now.strftime("%Y-%m-%d")
+        if self.state["day_key"] != day_key:
+            self.state["day_key"] = day_key
+            self.state["day_start_equity"] = equity
+            self._save_state()
+
+        guard = strategy.guard_action(
+            now, equity, self.state.get("day_start_equity"))
+        if guard == "week_lock":
+            self.state["week_locked"] = True
+            self._save_state()
+        if guard in ("day_lock", "day_stop"):
+            self.state["day_guard_key"] = day_key
+            self._save_state()
+
+        stay_flat = (
+            self.state.get("week_locked")
+            or guard is not None
+            or self.state.get("day_guard_key") == day_key
+        )
+        basis = strategy.capital_basis(equity)
+
+        # Drop expired cooldowns so the persisted state stays clean.
+        pruned = strategy.prune_cooldowns(self.state["cooldowns"], now)
+        if pruned != self.state["cooldowns"]:
+            self.state["cooldowns"] = pruned
+            self._save_state()
+
+        # Per-position stop / take-profit against the recorded entry price.
+        # Checked before building the target book (and even on a flat-guard
+        # tick) so the 6-hour cooldown is recorded and the exited symbol is
+        # excluded from this tick's book, with the next name filling its leg.
+        exited = set()
+        for name, pos in positions.items():
+            entry = self.state["entries"].get(name)
+            if not entry:
+                continue
+            reason = strategy.position_exit_reason(
+                float(entry["price"]), market[name]["mark"], pos["qty"])
+            if reason:
+                log(f"{name} {reason} at mark {market[name]['mark']:.4f} "
+                    f"(entry {float(entry['price']):.4f})")
+                exited.add(name)
+                if strategy.should_start_cooldown(reason):
+                    until = strategy.cooldown_until(now)
+                    self.state["cooldowns"][name] = until.isoformat()
+                    log(f"{name} on cooldown until {until.isoformat()} "
+                        f"({strategy.COOLDOWN_HOURS}h, no reopen/add)")
+        if exited:
+            self._save_state()
+
+        # Symbols still on cooldown never enter the target book: a closed
+        # position is not reopened, and any residual position is only
+        # closed/reduced below, never added to.
+        on_cooldown = strategy.active_cooldown_names(
+            self.state["cooldowns"], now)
+        log(f"equity=${equity:,.2f} basis=${basis:,.2f} "
+            f"positions={len(positions)} guard={guard} flat={stay_flat} "
+            f"cooldown={sorted(on_cooldown)}")
+
+        if stay_flat:
+            targets = {}
+        else:
+            targets = strategy.target_book(market, equity,
+                                           excluded=on_cooldown)
+        for name in exited:
+            targets.pop(name, None)
+
+        # Decide which names to trade: anything leaving the book, anything
+        # stopped out, and target names drifting beyond the band (or every
+        # target name when the book is empty).
+        book_empty = not positions
+        plan = []  # (phase, name, current_notional, target_notional)
+        for name, pos in positions.items():
+            target = targets.get(name, 0.0)
+            if name in exited or name not in targets:
+                # Includes cooldown names with a residual position: close
+                # it, never add to it.
+                plan.append((0, name, pos["notional"], 0.0))
+            elif (name in on_cooldown
+                    and abs(target) > abs(pos["notional"])):
+                # Defence in depth: cooldown names are excluded from the
+                # target book, but if one ever appears there, a residual
+                # position must not be added to during the cooldown.
+                continue
+            elif abs(target - pos["notional"]) > DRIFT_BAND * basis:
+                phase = 0 if abs(target) < abs(pos["notional"]) else 1
+                plan.append((phase, name, pos["notional"], target))
+        for name, target in targets.items():
+            if name in on_cooldown:
+                continue  # never reopen a symbol still on cooldown
+            if name not in positions and (book_empty
+                                          or abs(target) > DRIFT_BAND * basis):
+                plan.append((1, name, 0.0, target))
+
+        # Closes/reductions first, then opens/adds.
+        for _phase, name, current, target in sorted(plan):
+            pos = positions.get(name, {"qty": 0.0})
+            if not self._trade_toward(name, current, target,
+                                      market[name]["mark"], pos["qty"]):
+                log("stopping tick after order failure")
+                break
+            if target == 0:
+                self.state["entries"].pop(name, None)
+                self._save_state()
+
+        self._heartbeat(f"equity={equity:.2f} guard={guard}")
+
+
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true",
+                        help="run a single tick and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="log planned orders without posting them")
+    args = parser.parse_args(argv)
+
+    api_key = os.environ.get("PREDICTED_API_KEY", "").strip()
+    if not api_key:
+        print("PREDICTED_API_KEY is required", file=sys.stderr)
+        return 2
+    commit8 = os.environ.get("COMMIT8", "").strip()
+    if len(commit8) != 8 or not commit8.isalnum():
+        print("COMMIT8 must be set to the 8-character commit prefix; "
+              "refusing to trade without order tags", file=sys.stderr)
+        return 2
+
+    bot = Bot(
+        client=PredictedClient(api_key),
+        commit8=commit8,
+        state_path=os.environ.get("STATE_PATH", "state.json"),
+        heartbeat_path=os.environ.get("HEARTBEAT_PATH", "heartbeat.txt"),
+        dry_run=args.dry_run,
+    )
+
+    while True:
+        try:
+            bot.tick()
+        except Exception as exc:  # noqa: BLE001 - a bad tick must not kill us
+            log(f"tick error: {type(exc).__name__}: {exc}")
+            if args.once:
+                return 1
+        if args.once:
+            return 0
+        time.sleep(TICK_SECONDS)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
