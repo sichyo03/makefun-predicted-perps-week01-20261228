@@ -5,10 +5,15 @@ Trades only Hyperliquid perps (``<BASE>-PERP.HYPERLIQUID``, asset_class
 ``mf1.<COMMIT8>.<counter>`` client_order_id tag; the counter is persisted in
 the state file and incremented *before* each POST, and an order POST is
 never blind-retried — if the connection drops, the order list is checked
-for the tag before deciding anything. Read-only requests (predicted.gg
-GETs and the Hyperliquid ``metaAndAssetCtxs`` info query) are retried up
-to 4 attempts with 1/2/4s backoff on connection/timeout/truncated-body
-errors and HTTP 5xx, so a momentary drop does not fail the whole tick.
+for the tag before deciding anything. An order the server rejects with an
+HTTP 4xx (e.g. 422 ``unknown_symbol`` or 400) is logged with its error body
+and skipped — the tick continues with the next name instead of stopping;
+only an unconfirmed connection error (or an ambiguous HTTP 5xx) stops the
+tick's remaining orders. Read-only requests (predicted.gg GETs and the
+Hyperliquid ``metaAndAssetCtxs`` info query) are retried up to 4 attempts
+with 1/2/4s backoff on connection/timeout/truncated-body errors and HTTP
+5xx, and with a longer 5/10/20s backoff on HTTP 429, so a momentary drop
+or rate limit does not fail the whole tick.
 
 Required environment:
   PREDICTED_API_KEY  Bearer token for https://api.predicted.gg
@@ -41,9 +46,20 @@ MAX_SLICE_NOTIONAL = 20_000.0   # per-order cap; also under the 25% equity cap
 DRIFT_BAND = 0.08               # rebalance a name when drift > 8% of basis
 HTTP_TIMEOUT = 30
 # Read-only requests only: 4 attempts total, sleeping 1s, 2s, then 4s
-# between them. Order POSTs never use this (see Bot._send_order).
+# between them — or 5s, 10s, then 20s when the failure is HTTP 429.
+# Order POSTs never use this (see Bot._send_order).
 GET_MAX_ATTEMPTS = 4
 GET_RETRY_DELAYS = (1.0, 2.0, 4.0)
+GET_RATE_LIMIT_DELAYS = (5.0, 10.0, 20.0)
+
+# Order outcomes returned by Bot._send_order / Bot._trade_toward:
+#   ORDER_SENT     the order landed (or dry-run); keep trading this name
+#   ORDER_REJECTED the server answered HTTP 4xx and refused the order;
+#                  skip the rest of this name, continue with the next one
+#   ORDER_STOP     unconfirmed connection error or HTTP 5xx; stop the tick
+ORDER_SENT = "sent"
+ORDER_REJECTED = "rejected"
+ORDER_STOP = "stop"
 
 
 def log(message: str) -> None:
@@ -63,19 +79,47 @@ def is_retryable_error(exc: BaseException) -> bool:
     """True for transient read failures worth retrying a GET for.
 
     Connection drops (including ``RemoteDisconnected``), timeouts,
-    truncated bodies (``http.client.IncompleteRead``) and HTTP 5xx are
-    retryable. HTTP 4xx is a real answer from the server — retrying the
-    identical request would only repeat it — and unrelated errors
-    (bad JSON, programming errors) are not retried either.
+    truncated bodies (``http.client.IncompleteRead``), HTTP 5xx and
+    HTTP 429 (rate limited; retried with the longer backoff) are
+    retryable. Other HTTP 4xx codes are a real answer from the server —
+    retrying the identical request would only repeat it — and unrelated
+    errors (bad JSON, programming errors) are not retried either.
     """
     # HTTPError is a URLError subclass, so it must be classified first.
     if isinstance(exc, urllib.error.HTTPError):
-        return 500 <= exc.code < 600
+        return exc.code == 429 or 500 <= exc.code < 600
     if isinstance(exc, urllib.error.URLError):
         return True
     # IncompleteRead/RemoteDisconnected/BadStatusLine are HTTPExceptions;
     # ConnectionError/TimeoutError/socket and TLS errors are OSErrors.
     return isinstance(exc, (http.client.HTTPException, OSError))
+
+
+def _retry_delay(exc: BaseException, attempt: int) -> float:
+    """Backoff before the next read attempt (``attempt`` is 1-based).
+
+    HTTP 429 waits longer (5/10/20s) than other transient failures
+    (1/2/4s): the server has just told us to slow down.
+    """
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+        return GET_RATE_LIMIT_DELAYS[attempt - 1]
+    return GET_RETRY_DELAYS[attempt - 1]
+
+
+def _http_error_body(exc: urllib.error.HTTPError, limit: int = 200) -> str:
+    """Return a concise one-line excerpt of an HTTP error response body."""
+    try:
+        raw = exc.read(4096) if exc.fp is not None else b""
+    except Exception:  # noqa: BLE001 - a body we cannot read is just omitted
+        raw = b""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = str(raw or "")
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit - 3] + "..."
+    return text
 
 
 def _read_json(build_request, *, label: str, retry: bool,
@@ -100,7 +144,7 @@ def _read_json(build_request, *, label: str, retry: bool,
         except Exception as exc:
             if attempt >= attempts or not is_retryable_error(exc):
                 raise
-            delay = GET_RETRY_DELAYS[attempt - 1]
+            delay = _retry_delay(exc, attempt)
             log(f"{label} attempt {attempt}/{attempts} failed "
                 f"({type(exc).__name__}: {exc}); retrying in {delay:g}s")
             sleeper(delay)
@@ -234,8 +278,8 @@ class Bot:
         return f"mf1.{self.commit8}.{self.state['counter']}"
 
     def _send_order(self, name: str, side: str, notional: float,
-                    mark: float, exact_qty: float | None = None) -> bool:
-        """Send one sliced market order. Returns False to stop this tick.
+                    mark: float, exact_qty: float | None = None) -> str:
+        """Send one sliced market order; return an ORDER_* outcome.
 
         Buys are sized by notional (open/add long, close short). Sells are
         sized by qty (open/add short, close long); a full long close passes
@@ -247,7 +291,7 @@ class Bot:
                         else "")
             log(f"DRY-RUN {side} {symbol_for(name)} "
                 f"notional=${notional:,.2f}{qty_note}")
-            return True
+            return ORDER_SENT
 
         tag = self._next_tag()
         payload = {
@@ -269,8 +313,23 @@ class Bot:
         except urllib.error.HTTPError as exc:
             # HTTPError subclasses URLError, so this must come first: a
             # status answer means the server decided, unlike a drop.
-            log(f"POST {tag} rejected: HTTP {exc.code}")
-            return False
+            body = _http_error_body(exc)
+            body_note = f" body={body}" if body else ""
+            if 400 <= exc.code < 500:
+                # Confirmed rejection (e.g. 422 unknown_symbol, 400 bad
+                # request): this order did not land. Log it and let the
+                # tick continue with the next name — one bad symbol must
+                # not stop the whole book from trading.
+                log(f"POST {tag} {side} {symbol_for(name)} rejected: "
+                    f"HTTP {exc.code}{body_note}; skipping this name, "
+                    "continuing tick")
+                return ORDER_REJECTED
+            # HTTP 5xx is ambiguous — the order may or may not have
+            # landed — so stop this tick's orders and reconcile from the
+            # position list next tick rather than trading on blindly.
+            log(f"POST {tag} {side} {symbol_for(name)} failed: "
+                f"HTTP {exc.code}{body_note}; stopping tick orders")
+            return ORDER_STOP
         except (urllib.error.URLError, http.client.HTTPException,
                 OSError) as exc:
             # Never blind-retry: the order may have landed (a truncated
@@ -282,25 +341,31 @@ class Bot:
                              for o in self.client.orders())
             except Exception as check_exc:  # noqa: BLE001 - report, don't crash
                 log(f"order check failed ({check_exc}); stopping tick orders")
-                return False
+                return ORDER_STOP
             log(f"POST {tag} {'landed' if landed else 'not found'}; "
                 "not retrying")
-            return landed
+            # Landed: the order is in, keep trading. Not found: the
+            # connection dropped unconfirmed, so stop this tick's orders.
+            return ORDER_SENT if landed else ORDER_STOP
 
         log(f"order {tag} {side} {symbol_for(name)} "
             f"notional=${notional:,.2f} -> {result.get('status', result)}")
-        return True
+        return ORDER_SENT
 
     def _trade_toward(self, name: str, current: float, target: float,
-                      mark: float, current_qty: float) -> bool:
+                      mark: float, current_qty: float) -> str:
         """Move one name from current signed notional toward target.
 
         Reduction/close slices go first, then open/add slices. Each slice is
-        at most MAX_SLICE_NOTIONAL. Returns False if the tick should stop.
+        at most MAX_SLICE_NOTIONAL. Returns an ORDER_* outcome: ORDER_SENT
+        when the name reached its target, ORDER_REJECTED when the server
+        refused an order for this name (remaining slices for the name are
+        skipped, but the tick continues with the next name), ORDER_STOP
+        when the tick's remaining orders must stop.
         """
         delta = target - current
         if abs(delta) < 1.0:
-            return True
+            return ORDER_SENT
 
         # Phase 1: shrink toward zero (close or reduce).
         reduce_amount = 0.0
@@ -314,29 +379,42 @@ class Bot:
             closing_fully = is_final_slice and target == 0
             if current > 0:  # sell to close/reduce a long
                 exact = remaining_qty if closing_fully else None
-                if not self._send_order(name, "sell", slice_notional, mark,
-                                        exact_qty=exact):
-                    return False
+                outcome = self._send_order(name, "sell", slice_notional,
+                                           mark, exact_qty=exact)
+                if outcome != ORDER_SENT:
+                    # Rejected or unconfirmed: do not send further slices
+                    # for this name, and never proceed to the open phase
+                    # on top of a position we failed to reduce.
+                    return outcome
                 remaining_qty -= (exact if exact is not None
                                   else slice_notional / mark)
             else:            # buy to close/reduce a short
-                if not self._send_order(name, "buy", slice_notional, mark):
-                    return False
+                outcome = self._send_order(name, "buy", slice_notional, mark)
+                if outcome != ORDER_SENT:
+                    return outcome
             left -= slice_notional
 
         # Phase 2: open or add in the target direction.
         open_amount = abs(delta) - reduce_amount
         if open_amount <= 0.01 or target == 0:
-            return True
+            return ORDER_SENT
         side = "buy" if target > 0 else "sell"
         left = open_amount
+        opened_any = False
         while left > 0.01:
             slice_notional = min(left, MAX_SLICE_NOTIONAL)
-            if not self._send_order(name, side, slice_notional, mark):
-                return False
+            outcome = self._send_order(name, side, slice_notional, mark)
+            if outcome != ORDER_SENT:
+                # Record the entry only if at least one slice actually
+                # landed; a fully rejected open must not leave a phantom
+                # entry price for a position that does not exist.
+                if opened_any:
+                    self._record_entry(name, current, target, mark)
+                return outcome
+            opened_any = True
             left -= slice_notional
         self._record_entry(name, current, target, mark)
-        return True
+        return ORDER_SENT
 
     def _record_entry(self, name: str, current: float, target: float,
                       mark: float) -> None:
@@ -470,14 +548,21 @@ class Bot:
                                           or abs(target) > DRIFT_BAND * basis):
                 plan.append((1, name, 0.0, target))
 
-        # Closes/reductions first, then opens/adds.
+        # Closes/reductions first, then opens/adds. A confirmed HTTP 4xx
+        # rejection skips only that name; the tick continues with the next
+        # one. Only an unconfirmed connection error (or HTTP 5xx) stops
+        # the tick's remaining orders.
         for _phase, name, current, target in sorted(plan):
             pos = positions.get(name, {"qty": 0.0})
-            if not self._trade_toward(name, current, target,
-                                      market[name]["mark"], pos["qty"]):
-                log("stopping tick after order failure")
+            outcome = self._trade_toward(name, current, target,
+                                         market[name]["mark"], pos["qty"])
+            if outcome == ORDER_STOP:
+                log("stopping tick after unconfirmed order failure")
                 break
-            if target == 0:
+            if target == 0 and outcome == ORDER_SENT:
+                # Only forget the entry price once the close actually
+                # landed; a rejected close leaves the position (and its
+                # stop/take-profit reference) in place.
                 self.state["entries"].pop(name, None)
                 self._save_state()
 

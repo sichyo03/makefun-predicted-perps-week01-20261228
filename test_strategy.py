@@ -24,15 +24,24 @@ def market_from(rets, funding=None, vols=None):
     }
 
 
-# A clean snapshot: four stretched names, two crashing names, three oversold
-# names above -6%, and mid-pack fillers.
+# A clean snapshot over exactly the 9 registered perps: four stretched
+# names, two weakest names, and three oversold names above -6%.
 BASE_RETS = {
     "BTC": 0.20, "ETH": 0.18, "SOL": 0.16, "HYPE": 0.14,
-    "XRP": 0.05, "DOGE": 0.04, "ADA": 0.03, "LINK": 0.02,
-    "BNB": 0.01, "NEAR": 0.00, "SUI": -0.01, "AVAX": -0.02,
-    "LTC": -0.03, "BCH": -0.04, "UNI": -0.05,
-    "AAVE": -0.09, "TAO": -0.10,
+    "XRP": 0.02, "DOGE": -0.01, "NEAR": -0.03,
+    "UNI": -0.05, "ZEC": -0.09,
 }
+
+
+class UniverseTest(unittest.TestCase):
+    def test_universe_is_exactly_the_nine_registered_perps(self):
+        # Verified against predicted.gg /v1/instruments; anything else
+        # (ADA-PERP included) is rejected 422 unknown_symbol.
+        self.assertEqual(
+            set(strategy.UNIVERSE),
+            {"BTC", "DOGE", "ETH", "HYPE", "NEAR", "SOL", "UNI", "XRP",
+             "ZEC"})
+        self.assertEqual(len(strategy.UNIVERSE), 9)
 
 
 class BookSelectionTest(unittest.TestCase):
@@ -42,12 +51,13 @@ class BookSelectionTest(unittest.TestCase):
         for name in ("BTC", "ETH", "SOL", "HYPE"):
             self.assertEqual(weights[name], -0.45)
         # Short the two weakest.
-        for name in ("TAO", "AAVE"):
+        for name in ("ZEC", "UNI"):
             self.assertEqual(weights[name], -0.30)
         # Long the three most oversold names still above -6%.
-        for name in ("UNI", "BCH", "LTC"):
+        for name in ("NEAR", "DOGE", "XRP"):
             self.assertEqual(weights[name], 0.35)
         self.assertEqual(len(weights), 9)
+        self.assertEqual(set(weights), set(strategy.UNIVERSE))
 
     def test_gross_and_net(self):
         weights = strategy.target_weights(market_from(BASE_RETS))
@@ -59,21 +69,26 @@ class BookSelectionTest(unittest.TestCase):
     def test_no_name_on_both_sides(self):
         # With few names the rankings overlap; priority must keep one side.
         rets = {"BTC": 0.10, "ETH": 0.08, "SOL": 0.06, "HYPE": 0.04,
-                "XRP": -0.02, "DOGE": -0.03, "ADA": -0.04}
+                "XRP": -0.02, "DOGE": -0.03, "NEAR": -0.04}
         weights = strategy.target_weights(market_from(rets))
         self.assertEqual(len(weights), len(set(weights)))
         # Fade leg wins the top names; weakness takes the bottom two.
-        self.assertEqual(weights["ADA"], -0.30)
+        self.assertEqual(weights["NEAR"], -0.30)
         self.assertEqual(weights["DOGE"], -0.30)
         # Only XRP remains for the bounce leg.
         self.assertEqual(weights["XRP"], 0.35)
+        self.assertEqual(len(weights), 7)
 
     def test_bounce_skips_names_down_more_than_six_percent(self):
         rets = dict(BASE_RETS)
-        rets["UNI"] = -0.07  # too deep to long; AVAX fills instead
+        # NEAR is too deep to long; with only 9 names there is no filler
+        # behind it, so the bounce leg (and the book) comes up one short.
+        rets.update({"NEAR": -0.07, "UNI": -0.08, "ZEC": -0.09})
         weights = strategy.target_weights(market_from(rets))
-        self.assertNotIn("UNI", weights)
-        self.assertEqual(weights["AVAX"], 0.35)
+        self.assertNotIn("NEAR", weights)
+        self.assertEqual(weights["DOGE"], 0.35)
+        self.assertEqual(weights["XRP"], 0.35)
+        self.assertEqual(len(weights), 8)
 
 
 class FilterTest(unittest.TestCase):
@@ -82,31 +97,62 @@ class FilterTest(unittest.TestCase):
         weights = strategy.target_weights(market)
         self.assertNotIn("BTC", weights)
         self.assertEqual(weights["XRP"], -0.45)  # next strongest fills in
+        # Only 8 of the 9 names pass, so the book is one name smaller:
+        # the bounce leg is left with NEAR and DOGE.
+        self.assertEqual(weights["NEAR"], 0.35)
+        self.assertEqual(weights["DOGE"], 0.35)
+        self.assertEqual(len(weights), 8)
 
     def test_very_negative_funding_blocks_short(self):
         market = market_from(BASE_RETS, funding={"BTC": -0.001})
         weights = strategy.target_weights(market)
+        # BTC is filtered out of the fade leg and must not reappear as a
+        # bounce long of the most stretched name; XRP fills the fade
+        # slot and the book shrinks to 8 names.
         self.assertNotIn("BTC", weights)
         self.assertEqual(weights["XRP"], -0.45)
+        self.assertEqual(len(weights), 8)
 
     def test_very_positive_funding_blocks_long(self):
-        market = market_from(BASE_RETS, funding={"UNI": 0.001})
+        market = market_from(BASE_RETS, funding={"NEAR": 0.001})
         weights = strategy.target_weights(market)
-        self.assertNotIn("UNI", weights)
-        self.assertEqual(weights["AVAX"], 0.35)
+        self.assertNotIn("NEAR", weights)
+        self.assertEqual(weights["DOGE"], 0.35)
+        self.assertEqual(weights["XRP"], 0.35)
+        self.assertEqual(len(weights), 8)
 
     def test_funding_at_limit_is_allowed(self):
         market = market_from(BASE_RETS,
-                             funding={"BTC": -0.0005, "UNI": 0.0005})
+                             funding={"BTC": -0.0005, "NEAR": 0.0005})
         weights = strategy.target_weights(market)
         self.assertEqual(weights["BTC"], -0.45)
-        self.assertEqual(weights["UNI"], 0.35)
+        self.assertEqual(weights["NEAR"], 0.35)
+        self.assertEqual(len(weights), 9)
 
     def test_names_outside_universe_are_ignored(self):
         rets = dict(BASE_RETS)
-        rets["PEPE"] = 0.50
+        # ADA is the symbol that drew the live 422 unknown_symbol.
+        rets["ADA"] = 0.50
+        rets["PEPE"] = 0.49
         weights = strategy.target_weights(market_from(rets))
+        self.assertNotIn("ADA", weights)
         self.assertNotIn("PEPE", weights)
+        self.assertEqual(weights["BTC"], -0.45)
+        self.assertEqual(len(weights), 9)
+
+    def test_fewer_than_nine_passing_names_smaller_book(self):
+        market = market_from(
+            BASE_RETS,
+            vols={"BTC": 1_000_000.0, "ETH": 1_000_000.0})
+        weights = strategy.target_weights(market)
+        # Fade fills from the next passing names (SOL, HYPE, XRP, DOGE),
+        # weakness keeps ZEC/UNI, and only NEAR is left to bounce-long.
+        for name in ("SOL", "HYPE", "XRP", "DOGE"):
+            self.assertEqual(weights[name], -0.45)
+        for name in ("ZEC", "UNI"):
+            self.assertEqual(weights[name], -0.30)
+        self.assertEqual(weights["NEAR"], 0.35)
+        self.assertEqual(len(weights), 7)
 
 
 class CapitalBasisTest(unittest.TestCase):
@@ -122,7 +168,8 @@ class CapitalBasisTest(unittest.TestCase):
     def test_book_sized_from_capped_basis(self):
         book = strategy.target_book(market_from(BASE_RETS), 200_000.0)
         self.assertEqual(book["BTC"], -45_000.0)
-        self.assertEqual(book["UNI"], 35_000.0)
+        self.assertEqual(book["UNI"], -30_000.0)
+        self.assertEqual(book["NEAR"], 35_000.0)
         book = strategy.target_book(market_from(BASE_RETS), 50_000.0)
         self.assertEqual(book["BTC"], -22_500.0)
 
@@ -245,29 +292,28 @@ class CooldownTest(unittest.TestCase):
         excluded = strategy.active_cooldown_names(cooldowns, self.now)
         weights = strategy.target_weights(market, excluded=excluded)
         self.assertNotIn("BTC", weights)
-        # XRP is the next strongest name and takes the fade-short slot.
+        # XRP is the next strongest name and takes the fade-short slot;
+        # with no tenth name behind it, the book shrinks to 8 names.
         self.assertEqual(weights["XRP"], -0.45)
-        self.assertEqual(len(weights), 9)
+        self.assertEqual(len(weights), 8)
 
     def test_cooldown_excludes_weakness_and_bounce_names(self):
         weights = strategy.target_weights(
-            market_from(BASE_RETS), excluded={"TAO", "UNI"})
-        self.assertNotIn("TAO", weights)
-        self.assertNotIn("UNI", weights)
-        # BCH is next-weakest for the weakness leg is taken by bounce
-        # priority order: weakness fills from AAVE then UNI is excluded,
-        # so BCH shorts; bounce then longs LTC, AVAX, SUI.
-        self.assertEqual(weights["AAVE"], -0.30)
-        self.assertEqual(weights["BCH"], -0.30)
-        for name in ("LTC", "AVAX", "SUI"):
-            self.assertEqual(weights[name], 0.35)
-        self.assertEqual(len(weights), 9)
+            market_from(BASE_RETS), excluded={"ZEC", "NEAR"})
+        self.assertNotIn("ZEC", weights)
+        self.assertNotIn("NEAR", weights)
+        # Weakness fills from the next weakest passing names (UNI, DOGE)
+        # and only XRP remains for the bounce leg: a 7-name book.
+        self.assertEqual(weights["UNI"], -0.30)
+        self.assertEqual(weights["DOGE"], -0.30)
+        self.assertEqual(weights["XRP"], 0.35)
+        self.assertEqual(len(weights), 7)
 
     def test_target_book_excludes_cooldown_name(self):
         book = strategy.target_book(
-            market_from(BASE_RETS), 100_000.0, excluded={"BTC", "UNI"})
+            market_from(BASE_RETS), 100_000.0, excluded={"BTC", "NEAR"})
         self.assertNotIn("BTC", book)
-        self.assertNotIn("UNI", book)
+        self.assertNotIn("NEAR", book)
         self.assertEqual(book["XRP"], -45_000.0)
 
     def test_expired_cooldown_name_can_reenter_book(self):

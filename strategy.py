@@ -14,9 +14,16 @@ Book shape (short-biased, mirroring the provisional leaderboard pattern):
   * weakness-short: 2 lowest 24h returns,  -30% of capital basis each
   * bounce-long   : 3 lowest 24h returns still above -6%, +35% each
 
-Gross target is about 345% of basis and net about -135% of basis. The capital
-basis is capped at the $100,000 starting paper equity, so take-profit proceeds
-are never recycled into larger buys.
+Gross target is about 345% of basis and net about -135% of basis when all
+nine names pass. The capital basis is capped at the $100,000 starting paper
+equity, so take-profit proceeds are never recycled into larger buys.
+
+The universe is exactly the nine perps registered on predicted.gg
+(``/v1/instruments``); anything else (e.g. ADA-PERP) is rejected with
+HTTP 422 ``unknown_symbol``, so it must never enter the book. When a name is
+filtered out (volume, funding, cooldown, or the bounce return floor), the
+next ranked name that passes fills its leg; if fewer than nine names pass,
+the book is simply smaller than nine names.
 
 After a position exits on its stop-loss or take-profit, that symbol sits out
 a 6-hour cooldown: it is excluded from the target book (the next ranked name
@@ -27,11 +34,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-# Liquid Hyperliquid perp universe considered for the book.
+# Exactly the nine perps registered on predicted.gg (/v1/instruments),
+# each traded as <BASE>-PERP.HYPERLIQUID. No other base may be ordered:
+# unregistered symbols are rejected with HTTP 422 unknown_symbol.
 UNIVERSE = (
-    "BTC", "ETH", "SOL", "HYPE", "ZEC", "XRP", "DOGE", "ADA", "LINK",
-    "BNB", "NEAR", "SUI", "AVAX", "LTC", "BCH", "UNI", "AAVE", "TAO",
-    "WLD", "ENA", "ONDO", "CRV", "ARB", "OP", "INJ",
+    "BTC", "DOGE", "ETH", "HYPE", "NEAR", "SOL", "UNI", "XRP", "ZEC",
 )
 
 STARTING_EQUITY = 100_000.0
@@ -153,6 +160,8 @@ def target_weights(market: dict, excluded=None) -> dict:
     A name can only appear on one side. Priority when ranks overlap:
     fade-short first, then weakness-short, then bounce-long; each leg fills
     from the next names in its ranking when a candidate is taken or filtered.
+    If fewer than nine names pass the volume/funding/return filters, the
+    book holds fewer than nine names rather than forcing a filtered name in.
 
     Names in ``excluded`` (e.g. symbols still on stop/take-profit cooldown)
     never enter the book; the next ranked name fills their leg instead.
@@ -163,6 +172,10 @@ def target_weights(market: dict, excluded=None) -> dict:
     by_ret_desc = sorted(names, key=lambda n: float(market[n]["ret24"]),
                          reverse=True)
     by_ret_asc = list(reversed(by_ret_desc))
+    # The strongest movers are fade candidates, never bounce longs: if one
+    # is filtered out of the fade leg by funding, the book shrinks instead
+    # of longing the most stretched name in the universe.
+    fade_ranked = set(by_ret_desc[:FADE_COUNT])
 
     weights: dict = {}
 
@@ -188,7 +201,8 @@ def target_weights(market: dict, excluded=None) -> dict:
     for name in by_ret_asc:
         if added >= BOUNCE_COUNT:
             break
-        if name in weights or not _long_ok(market[name]):
+        if (name in weights or name in fade_ranked
+                or not _long_ok(market[name])):
             continue
         if float(market[name]["ret24"]) <= BOUNCE_MIN_RET24:
             continue

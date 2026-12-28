@@ -13,9 +13,10 @@ Hyperliquid perpetuals book traded on predicted.gg paper equity.
   are banked, never recycled into larger buys.
 - **Perps only**: `<BASE>-PERP.HYPERLIQUID`, `asset_class: crypto`. No spot
   orders are ever sent.
-- Universe: 25 liquid Hyperliquid perps (BTC, ETH, SOL, HYPE, ZEC, XRP, DOGE,
-  ADA, LINK, BNB, NEAR, SUI, AVAX, LTC, BCH, UNI, AAVE, TAO, WLD, ENA, ONDO,
-  CRV, ARB, OP, INJ), filtered to 24h volume ≥ $3M.
+- Universe: exactly the 9 perps registered on predicted.gg
+  (`/v1/instruments`) — BTC, DOGE, ETH, HYPE, NEAR, SOL, UNI, XRP, ZEC —
+  filtered to 24h volume ≥ $3M. Unregistered symbols (e.g. ADA-PERP) are
+  rejected with HTTP 422 `unknown_symbol` and are never ordered.
 
 ## Strategy
 
@@ -33,13 +34,18 @@ Every 5 minutes the bot ranks the universe by 24h return
   provisional leaderboard leaders.
 - Funding guard: no long when funding > +0.05%/hour, no short when funding
   < −0.05%/hour. A name never sits on both sides; priority is
-  fade-short > weakness-short > bounce-long.
+  fade-short > weakness-short > bounce-long. When a name is filtered out,
+  the next ranked name that passes fills its leg; if fewer than nine names
+  pass, the book is smaller than nine names.
 - Rebalance only when a name drifts more than 8% of basis from target (or the
   book is empty). Closes/reductions go before opens/adds, and every order is
   sliced to at most **$20,000 notional** (also under the 25%-of-equity cap).
 - Every order is tagged `mf1.<COMMIT8>.<counter>`; the counter is persisted
   and incremented before each POST, and a dropped POST is never blind-retried
-  — the order list is checked for the tag first.
+  — the order list is checked for the tag first. An order rejected with an
+  HTTP 4xx is logged with its error body and skipped, and the tick continues
+  with the next name; only an unconfirmed connection error stops the tick.
+  Read-only requests retry HTTP 429 with a longer 5/10/20s backoff.
 
 ## Risk guards
 
@@ -74,11 +80,13 @@ The bot refuses to start without `PREDICTED_API_KEY` and `COMMIT8`.
 
 ## Tests
 
-Offline unit tests cover book selection, funding/volume filters, the capital
-basis cap, and the daily/weekly/final guards:
+Offline unit tests cover book selection over the 9-name universe,
+funding/volume filters, the capital basis cap, the daily/weekly/final
+guards, HTTP 429 read retries, and continuing the tick after an HTTP 4xx
+order rejection:
 
 ```bash
-python3 -m unittest test_strategy -v
+python3 -m unittest test_strategy test_live_bot -v
 ```
 
 ## License

@@ -6,12 +6,15 @@ backoff sleeper is a list-append, so the suite runs instantly.
 Run: python3 -m unittest test_live_bot -v
 """
 
+import contextlib
 import http.client
+import io
 import json
 import os
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 import live_bot
 
@@ -39,9 +42,10 @@ def json_response(payload):
     return FakeResponse(json.dumps(payload).encode())
 
 
-def http_error(code):
+def http_error(code, body=None):
+    fp = io.BytesIO(body.encode()) if body is not None else None
     return urllib.error.HTTPError(
-        "https://example.invalid/", code, f"HTTP {code}", hdrs=None, fp=None)
+        "https://example.invalid/", code, f"HTTP {code}", hdrs=None, fp=fp)
 
 
 class ScriptedOpener:
@@ -71,11 +75,11 @@ class RetryClassificationTest(unittest.TestCase):
         ):
             self.assertTrue(live_bot.is_retryable_error(exc), repr(exc))
 
-    def test_http_5xx_is_retryable_but_4xx_is_not(self):
-        for code in (500, 502, 503, 599):
+    def test_http_5xx_and_429_are_retryable_but_other_4xx_is_not(self):
+        for code in (429, 500, 502, 503, 599):
             self.assertTrue(
                 live_bot.is_retryable_error(http_error(code)), code)
-        for code in (400, 401, 403, 404, 422, 429):
+        for code in (400, 401, 403, 404, 422):
             self.assertFalse(
                 live_bot.is_retryable_error(http_error(code)), code)
 
@@ -86,6 +90,8 @@ class RetryClassificationTest(unittest.TestCase):
     def test_retry_budget_is_four_attempts_with_1_2_4_backoff(self):
         self.assertEqual(live_bot.GET_MAX_ATTEMPTS, 4)
         self.assertEqual(live_bot.GET_RETRY_DELAYS, (1.0, 2.0, 4.0))
+        # HTTP 429 backs off longer: 5s, 10s, then 20s.
+        self.assertEqual(live_bot.GET_RATE_LIMIT_DELAYS, (5.0, 10.0, 20.0))
 
 
 class PredictedGetRetryTest(unittest.TestCase):
@@ -120,6 +126,23 @@ class PredictedGetRetryTest(unittest.TestCase):
         self.assertEqual(len(opener.requests), 2)
         self.assertEqual(sleeps, [1.0])
 
+    def test_get_retries_http_429_with_longer_backoff(self):
+        client, opener, sleeps = self.make_client([
+            http_error(429),
+            http_error(429),
+            json_response({"equity": 100_000.0}),
+        ])
+        self.assertEqual(client.account(), {"equity": 100_000.0})
+        self.assertEqual(len(opener.requests), 3)
+        self.assertEqual(sleeps, [5.0, 10.0])
+
+    def test_get_gives_up_after_four_429_attempts(self):
+        client, opener, sleeps = self.make_client([http_error(429)] * 4)
+        with self.assertRaises(urllib.error.HTTPError):
+            client.account()
+        self.assertEqual(len(opener.requests), 4)
+        self.assertEqual(sleeps, [5.0, 10.0, 20.0])
+
     def test_get_gives_up_after_four_attempts(self):
         client, opener, sleeps = self.make_client([
             urllib.error.URLError(TimeoutError("timed out")),
@@ -130,11 +153,12 @@ class PredictedGetRetryTest(unittest.TestCase):
         self.assertEqual(sleeps, [1.0, 2.0, 4.0])
 
     def test_get_does_not_retry_http_4xx(self):
-        client, opener, sleeps = self.make_client([http_error(404)])
-        with self.assertRaises(urllib.error.HTTPError):
-            client.account()
-        self.assertEqual(len(opener.requests), 1)
-        self.assertEqual(sleeps, [])
+        for code in (404, 422):
+            client, opener, sleeps = self.make_client([http_error(code)])
+            with self.assertRaises(urllib.error.HTTPError):
+                client.account()
+            self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(sleeps, [])
 
 
 class OrderPostNeverRetriesTest(unittest.TestCase):
@@ -160,6 +184,16 @@ class OrderPostNeverRetriesTest(unittest.TestCase):
             client.post_order({"symbol": "BTC-PERP.HYPERLIQUID"})
         self.assertEqual(len(opener.requests), 1)
         self.assertEqual(sleeps, [])
+
+    def test_post_http_422_and_429_are_single_attempt(self):
+        # The 429 retry applies to read-only GETs only; an order POST is
+        # never replayed, whatever the status code.
+        for code in (400, 422, 429):
+            client, opener, sleeps = self.make_client([http_error(code)])
+            with self.assertRaises(urllib.error.HTTPError):
+                client.post_order({"symbol": "BTC-PERP.HYPERLIQUID"})
+            self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(sleeps, [])
 
 
 class FetchMarketRetryTest(unittest.TestCase):
@@ -201,22 +235,42 @@ class FetchMarketRetryTest(unittest.TestCase):
 
 
 class _StubClient:
-    """Order POST fails as scripted; the order list is fixed."""
+    """Order POSTs follow a scripted outcome list; order list is fixed.
 
-    def __init__(self, post_error, orders):
-        self.post_error = post_error
-        self._orders = orders
+    Each outcome is either an exception to raise or a dict to return.
+    A single non-list outcome is repeated for every POST.
+    """
+
+    def __init__(self, post_outcomes, orders=()):
+        if isinstance(post_outcomes, list):
+            self._outcomes = list(post_outcomes)
+        else:
+            self._outcomes = None
+            self._repeat = post_outcomes
+        self._orders = list(orders)
         self.post_calls = 0
+        self.payloads = []
 
     def post_order(self, payload):
         self.post_calls += 1
-        raise self.post_error
+        self.payloads.append(payload)
+        outcome = (self._outcomes.pop(0) if self._outcomes is not None
+                   else self._repeat)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     def orders(self):
         return self._orders
 
+    def account(self):
+        return {"equity": 100_000.0}
 
-class SendOrderDropTest(unittest.TestCase):
+    def positions(self):
+        return []
+
+
+class _BotTestCase(unittest.TestCase):
     def make_bot(self, client):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -225,25 +279,132 @@ class SendOrderDropTest(unittest.TestCase):
             state_path=os.path.join(tmp.name, "state.json"),
             heartbeat_path=os.path.join(tmp.name, "heartbeat.txt"))
 
+
+class SendOrderDropTest(_BotTestCase):
+
     def test_truncated_post_response_checks_tag_without_reposting(self):
         # First tag from a fresh counter is mf1.abcd1234.1 and it landed.
         client = _StubClient(
             http.client.IncompleteRead(b"{"),
             [{"client_order_id": "mf1.abcd1234.1"}])
         bot = self.make_bot(client)
-        self.assertTrue(bot._send_order("BTC", "buy", 1_000.0, 100.0))
+        self.assertEqual(bot._send_order("BTC", "buy", 1_000.0, 100.0),
+                         live_bot.ORDER_SENT)
         self.assertEqual(client.post_calls, 1)
 
     def test_dropped_post_with_no_landed_tag_stops_without_reposting(self):
         client = _StubClient(ConnectionError("dropped"), [])
         bot = self.make_bot(client)
-        self.assertFalse(bot._send_order("BTC", "buy", 1_000.0, 100.0))
+        self.assertEqual(bot._send_order("BTC", "buy", 1_000.0, 100.0),
+                         live_bot.ORDER_STOP)
         self.assertEqual(client.post_calls, 1)
 
-    def test_post_http_rejection_stops_without_reposting(self):
-        client = _StubClient(http_error(422), [])
+    def test_post_http_422_rejection_is_logged_and_tick_continues(self):
+        client = _StubClient(
+            http_error(422, body='{"error": "unknown_symbol"}'), [])
         bot = self.make_bot(client)
-        self.assertFalse(bot._send_order("BTC", "buy", 1_000.0, 100.0))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            outcome = bot._send_order("BTC", "sell", 1_000.0, 100.0)
+        # Confirmed rejection: not a stop, and never reposted.
+        self.assertEqual(outcome, live_bot.ORDER_REJECTED)
+        self.assertEqual(client.post_calls, 1)
+        logged = out.getvalue()
+        self.assertIn("HTTP 422", logged)
+        self.assertIn("unknown_symbol", logged)
+        self.assertIn("continuing tick", logged)
+
+    def test_post_http_400_rejection_also_continues(self):
+        client = _StubClient(http_error(400, body="bad request"), [])
+        bot = self.make_bot(client)
+        self.assertEqual(bot._send_order("ETH", "buy", 1_000.0, 100.0),
+                         live_bot.ORDER_REJECTED)
+        self.assertEqual(client.post_calls, 1)
+
+    def test_post_http_5xx_stops_tick_without_reposting(self):
+        client = _StubClient(http_error(503, body="upstream error"), [])
+        bot = self.make_bot(client)
+        self.assertEqual(bot._send_order("BTC", "buy", 1_000.0, 100.0),
+                         live_bot.ORDER_STOP)
+        self.assertEqual(client.post_calls, 1)
+
+
+class TradeTowardRejectionTest(_BotTestCase):
+    def test_rejected_name_skips_its_slices_next_name_still_trades(self):
+        # BTC's first slice is rejected 422; its remaining slices must be
+        # skipped (one POST, not three), no phantom entry is recorded,
+        # and the next name in the same tick trades normally.
+        client = _StubClient(
+            [http_error(422, body='{"error": "unknown_symbol"}')]
+            + [{"status": "filled"}] * 3)
+        bot = self.make_bot(client)
+        outcome = bot._trade_toward("BTC", 0.0, -45_000.0, 100.0, 0.0)
+        self.assertEqual(outcome, live_bot.ORDER_REJECTED)
+        self.assertEqual(client.post_calls, 1)
+        self.assertNotIn("BTC", bot.state["entries"])
+
+        outcome = bot._trade_toward("ETH", 0.0, -45_000.0, 100.0, 0.0)
+        self.assertEqual(outcome, live_bot.ORDER_SENT)
+        self.assertEqual(client.post_calls, 1 + 3)  # ETH in 3 slices
+        self.assertIn("ETH", bot.state["entries"])
+
+    def test_rejected_close_keeps_entry_and_skips_open_phase(self):
+        # Closing a long is rejected: the entry price must survive (the
+        # position is still open) and no flip/open order may follow.
+        client = _StubClient(http_error(422, body="unknown_symbol"))
+        bot = self.make_bot(client)
+        bot.state["entries"]["BTC"] = {"price": 90.0, "side": "long"}
+        outcome = bot._trade_toward("BTC", 30_000.0, -30_000.0, 100.0, 300.0)
+        self.assertEqual(outcome, live_bot.ORDER_REJECTED)
+        self.assertEqual(client.post_calls, 1)
+        self.assertEqual(bot.state["entries"]["BTC"]["price"], 90.0)
+
+
+class TickRejectionTest(_BotTestCase):
+    MARKET = {
+        name: {"ret24": ret, "funding": 0.0, "vol": 50_000_000.0,
+               "mark": 100.0}
+        for name, ret in {
+            "BTC": 0.20, "ETH": 0.18, "SOL": 0.16, "HYPE": 0.14,
+            "XRP": 0.02, "DOGE": -0.01, "NEAR": -0.03,
+            "UNI": -0.05, "ZEC": -0.09,
+        }.items()
+    }
+
+    def run_tick(self, client):
+        bot = self.make_bot(client)
+        with mock.patch.object(live_bot, "fetch_market",
+                               return_value=dict(self.MARKET)), \
+                mock.patch.object(live_bot.strategy, "guard_action",
+                                  return_value=None):
+            bot.tick()
+        return bot
+
+    def test_422_on_first_name_continues_with_rest_of_book(self):
+        # Plan order is alphabetical within the open phase, so BTC posts
+        # first and is rejected; every other name must still trade in
+        # this same tick. Full book is 22 slices; BTC contributes 1
+        # attempted slice instead of 3, so 20 POSTs in total.
+        client = _StubClient(
+            [http_error(422, body='{"error": "unknown_symbol"}')]
+            + [{"status": "filled"}] * 30)
+        bot = self.run_tick(client)
+        symbols = [p["symbol"] for p in client.payloads]
+        self.assertEqual(client.post_calls, 20)
+        self.assertEqual(symbols.count("BTC-PERP.HYPERLIQUID"), 1)
+        for name in ("DOGE", "ETH", "HYPE", "NEAR", "SOL", "UNI", "XRP",
+                     "ZEC"):
+            self.assertIn(f"{name}-PERP.HYPERLIQUID", symbols)
+        self.assertNotIn("BTC", bot.state["entries"])
+        self.assertIn("ETH", bot.state["entries"])
+
+    def test_unconfirmed_connection_error_stops_tick(self):
+        # The one failure that does stop the tick: the POST connection
+        # drops and the tag is nowhere in the order list.
+        client = _StubClient(
+            [ConnectionError("dropped")] + [{"status": "filled"}] * 30,
+            orders=[])
+        self.run_tick(client)
         self.assertEqual(client.post_calls, 1)
 
 
