@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 import urllib.error
+from decimal import Decimal
 from unittest import mock
 
 import live_bot
@@ -271,13 +272,14 @@ class _StubClient:
 
 
 class _BotTestCase(unittest.TestCase):
-    def make_bot(self, client):
+    def make_bot(self, client, dry_run=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         return live_bot.Bot(
             client=client, commit8="abcd1234",
             state_path=os.path.join(tmp.name, "state.json"),
-            heartbeat_path=os.path.join(tmp.name, "heartbeat.txt"))
+            heartbeat_path=os.path.join(tmp.name, "heartbeat.txt"),
+            dry_run=dry_run)
 
 
 class SendOrderDropTest(_BotTestCase):
@@ -406,6 +408,162 @@ class TickRejectionTest(_BotTestCase):
             orders=[])
         self.run_tick(client)
         self.assertEqual(client.post_calls, 1)
+
+
+class SellQtyIncrementTest(_BotTestCase):
+    """Sell qty floors to the symbol increment (422 qty_increment)."""
+
+    def test_increment_table_covers_universe_exactly(self):
+        self.assertEqual(
+            live_bot.QTY_INCREMENTS,
+            {
+                "BTC": Decimal("0.00001"),
+                "DOGE": Decimal("1"),
+                "ETH": Decimal("0.0001"),
+                "HYPE": Decimal("0.01"),
+                "NEAR": Decimal("0.1"),
+                "SOL": Decimal("0.01"),
+                "UNI": Decimal("0.1"),
+                "XRP": Decimal("1"),
+                "ZEC": Decimal("0.01"),
+            })
+        self.assertEqual(set(live_bot.QTY_INCREMENTS),
+                         set(live_bot.strategy.UNIVERSE))
+
+    def test_floor_qty_per_increment(self):
+        cases = [
+            # (name, computed qty, floored qty string sent)
+            ("BTC", 0.123456789, "0.12345"),
+            ("DOGE", 123.9, "123"),
+            ("ETH", 1.23456, "1.2345"),
+            ("HYPE", 1.239, "1.23"),
+            ("NEAR", 1.29, "1.2"),
+            ("SOL", 1.239, "1.23"),
+            ("UNI", 1.29, "1.2"),
+            ("XRP", 45.9, "45"),
+            ("ZEC", 1.239, "1.23"),
+        ]
+        for name, qty, expected in cases:
+            floored = live_bot.floor_sell_qty(name, qty)
+            self.assertEqual(live_bot.format_qty(floored), expected,
+                             (name, qty))
+            # The floored qty is an exact multiple of the increment.
+            self.assertEqual(floored % live_bot.QTY_INCREMENTS[name], 0,
+                             (name, qty))
+
+    def test_format_has_no_scientific_notation_or_excess_zeros(self):
+        cases = [
+            ("BTC", 0.00001, "0.00001"),   # one increment, not 1E-5
+            ("BTC", 1.0, "1"),             # not 1.00000
+            ("DOGE", 1000.0, "1000"),      # not 1000.000000
+            ("DOGE", 1234567.8, "1234567"),
+            ("NEAR", 2.0, "2"),            # not 2.0
+            ("ETH", 0.5, "0.5"),           # not 0.5000
+        ]
+        for name, qty, expected in cases:
+            self.assertEqual(
+                live_bot.format_qty(live_bot.floor_sell_qty(name, qty)),
+                expected, (name, qty))
+
+    def test_qty_below_one_increment_floors_to_zero(self):
+        for name, qty in (("BTC", 0.000009), ("DOGE", 0.9),
+                          ("ETH", 0.00009), ("NEAR", 0.09),
+                          ("XRP", 0.5)):
+            self.assertEqual(live_bot.floor_sell_qty(name, qty), 0,
+                             (name, qty))
+
+    def test_send_order_posts_floored_sell_qty(self):
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        # Open short: 1239 / 10 = 123.9 DOGE -> floored to 123.
+        self.assertEqual(bot._send_order("DOGE", "sell", 1_239.0, 10.0),
+                         live_bot.ORDER_SENT)
+        # 12345.6789 / 100000 = 0.123456789 BTC -> floored to 0.12345.
+        self.assertEqual(
+            bot._send_order("BTC", "sell", 12_345.6789, 100_000.0),
+            live_bot.ORDER_SENT)
+        self.assertEqual([p["qty"] for p in client.payloads],
+                         ["123", "0.12345"])
+        for payload in client.payloads:
+            self.assertNotIn("notional", payload)
+
+    def test_zero_floored_sell_is_skipped_without_posting(self):
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            # 0.5 / 100000 = 0.000005 BTC < one 0.00001 increment.
+            outcome = bot._send_order("BTC", "sell", 0.5, 100_000.0)
+        self.assertEqual(outcome, live_bot.ORDER_SKIPPED)
+        self.assertEqual(client.post_calls, 0)
+        # No order tag is burned for an order that was never posted.
+        self.assertEqual(bot.state["counter"], 0)
+        self.assertIn("skipping sell BTC-PERP.HYPERLIQUID", out.getvalue())
+        self.assertIn("floors to zero", out.getvalue())
+
+    def test_full_long_close_sends_exact_qty_unfloored(self):
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        # Exact position qty, formatted without excess zeros.
+        bot._send_order("DOGE", "sell", 1_230.0, 10.0, exact_qty=123.0)
+        bot._send_order("BTC", "sell", 12_345.0, 100_000.0,
+                        exact_qty=0.12345)
+        # Exact means exact: never floored down to the increment, so
+        # the position really closes instead of leaving a residual.
+        bot._send_order("NEAR", "sell", 12.5, 10.0, exact_qty=1.25)
+        self.assertEqual([p["qty"] for p in client.payloads],
+                         ["123", "0.12345", "1.25"])
+
+    def test_multi_slice_full_close_tracks_floored_remainder(self):
+        # Long 100 DOGE at mark 300 ($30k): first slice $20k is
+        # 66.66.. DOGE, floored to 66; the final slice must close the
+        # true remainder 34, not 100 - 66.66.. = 33.33...
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        outcome = bot._trade_toward("DOGE", 30_000.0, 0.0, 300.0, 100.0)
+        self.assertEqual(outcome, live_bot.ORDER_SENT)
+        self.assertEqual([p["qty"] for p in client.payloads],
+                         ["66", "34"])
+
+    def test_reduce_and_open_short_sells_are_floored(self):
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        # Reduce a long: sell $1,239 of DOGE at mark 10 -> 123, and
+        # stop there (no flip into a short).
+        outcome = bot._trade_toward("DOGE", 5_000.0, 3_761.0, 10.0, 500.0)
+        self.assertEqual(outcome, live_bot.ORDER_SENT)
+        # Open a short: sell $1,239 of XRP at mark 10 -> 123.
+        outcome = bot._trade_toward("XRP", 0.0, -1_239.0, 10.0, 0.0)
+        self.assertEqual(outcome, live_bot.ORDER_SENT)
+        self.assertEqual([p["qty"] for p in client.payloads],
+                         ["123", "123"])
+        self.assertEqual(bot.state["entries"]["XRP"]["side"], "short")
+
+    def test_zero_floored_open_short_leaves_no_phantom_entry(self):
+        # $5,000 of DOGE at mark 10,000 is 0.5 DOGE: floors to zero,
+        # so nothing posts and no entry price is recorded.
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client)
+        outcome = bot._trade_toward("DOGE", 0.0, -5_000.0, 10_000.0, 0.0)
+        self.assertEqual(outcome, live_bot.ORDER_SKIPPED)
+        self.assertEqual(client.post_calls, 0)
+        self.assertNotIn("DOGE", bot.state["entries"])
+
+    def test_dry_run_logs_floored_qty_and_skips_zero(self):
+        client = _StubClient({"status": "filled"})
+        bot = self.make_bot(client, dry_run=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                bot._send_order("DOGE", "sell", 1_239.0, 10.0),
+                live_bot.ORDER_SENT)
+            self.assertEqual(
+                bot._send_order("BTC", "sell", 0.5, 100_000.0),
+                live_bot.ORDER_SKIPPED)
+        self.assertEqual(client.post_calls, 0)
+        self.assertIn("DRY-RUN sell DOGE-PERP.HYPERLIQUID", out.getvalue())
+        self.assertIn("qty=123", out.getvalue())
+        self.assertIn("floors to zero", out.getvalue())
 
 
 if __name__ == "__main__":

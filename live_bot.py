@@ -9,7 +9,13 @@ for the tag before deciding anything. An order the server rejects with an
 HTTP 4xx (e.g. 422 ``unknown_symbol`` or 400) is logged with its error body
 and skipped — the tick continues with the next name instead of stopping;
 only an unconfirmed connection error (or an ambiguous HTTP 5xx) stops the
-tick's remaining orders. Read-only requests (predicted.gg GETs and the
+tick's remaining orders. Sell orders are sized by qty, and the server
+rejects a qty that is not a multiple of the symbol's qty increment with
+422 ``qty_increment``, so every computed sell qty is floored to that
+increment before posting (a full long close instead sends the exact
+position qty, which is already increment-aligned); a sell whose floored
+qty is zero is skipped with a log line and never posted. Read-only
+requests (predicted.gg GETs and the
 Hyperliquid ``metaAndAssetCtxs`` info query) are retried up to 4 attempts
 with 1/2/4s backoff on connection/timeout/truncated-body errors and HTTP
 5xx, and with a longer 5/10/20s backoff on HTTP 429, so a momentary drop
@@ -36,6 +42,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from decimal import ROUND_FLOOR, Decimal
 
 import strategy
 
@@ -52,13 +59,33 @@ GET_MAX_ATTEMPTS = 4
 GET_RETRY_DELAYS = (1.0, 2.0, 4.0)
 GET_RATE_LIMIT_DELAYS = (5.0, 10.0, 20.0)
 
+# Per-symbol sell-qty increments (verified: a sell qty that is not a
+# multiple of its symbol's increment is rejected 422 qty_increment).
+# Buys are sized by notional, so only sells need flooring to these.
+QTY_INCREMENTS = {
+    "BTC": Decimal("0.00001"),
+    "DOGE": Decimal("1"),
+    "ETH": Decimal("0.0001"),
+    "HYPE": Decimal("0.01"),
+    "NEAR": Decimal("0.1"),
+    "SOL": Decimal("0.01"),
+    "UNI": Decimal("0.1"),
+    "XRP": Decimal("1"),
+    "ZEC": Decimal("0.01"),
+}
+
 # Order outcomes returned by Bot._send_order / Bot._trade_toward:
 #   ORDER_SENT     the order landed (or dry-run); keep trading this name
 #   ORDER_REJECTED the server answered HTTP 4xx and refused the order;
 #                  skip the rest of this name, continue with the next one
+#   ORDER_SKIPPED  nothing was posted: the sell qty floored to zero at
+#                  the symbol's increment; skip this name like a
+#                  rejection (later slices are no larger, so they would
+#                  floor to zero too), continue with the next one
 #   ORDER_STOP     unconfirmed connection error or HTTP 5xx; stop the tick
 ORDER_SENT = "sent"
 ORDER_REJECTED = "rejected"
+ORDER_SKIPPED = "skipped"
 ORDER_STOP = "stop"
 
 
@@ -73,6 +100,37 @@ def symbol_for(name: str) -> str:
 
 def name_for(symbol: str) -> str:
     return symbol.split("-PERP.")[0]
+
+
+def floor_sell_qty(name: str, qty: float) -> Decimal:
+    """Floor a computed sell qty down to the symbol's qty increment.
+
+    Decimal arithmetic (via ``str(qty)``, the float's shortest repr)
+    keeps the result an exact multiple of the increment — no float dust
+    like 0.12345000000000001 that would trip the 422 qty_increment
+    check again. A qty below one increment floors to zero. Names
+    outside the nine-symbol universe have no known increment; their
+    qty passes through unfloored and the server's 422 unknown_symbol
+    rejection (handled in Bot._send_order) skips them.
+    """
+    increment = QTY_INCREMENTS.get(name)
+    amount = Decimal(str(qty))
+    if increment is None:
+        return amount
+    if amount <= 0:
+        return Decimal(0)
+    steps = (amount / increment).to_integral_value(rounding=ROUND_FLOOR)
+    return steps * increment
+
+
+def format_qty(qty: Decimal) -> str:
+    """Format a qty for the order payload.
+
+    Plain decimal notation, never scientific, and no trailing zeros
+    beyond the increment (``123`` for DOGE, ``0.12345`` for BTC, not
+    ``123.000000`` / ``0.123450``).
+    """
+    return format(qty.normalize(), "f")
 
 
 def is_retryable_error(exc: BaseException) -> bool:
@@ -278,17 +336,34 @@ class Bot:
         return f"mf1.{self.commit8}.{self.state['counter']}"
 
     def _send_order(self, name: str, side: str, notional: float,
-                    mark: float, exact_qty: float | None = None) -> str:
+                    mark: float,
+                    exact_qty: Decimal | float | None = None) -> str:
         """Send one sliced market order; return an ORDER_* outcome.
 
         Buys are sized by notional (open/add long, close short). Sells are
-        sized by qty (open/add short, close long); a full long close passes
-        the exact position qty.
+        sized by qty (open/add short, reduce/close long): a computed sell
+        qty is floored to the symbol's qty increment before posting, and
+        skipped (ORDER_SKIPPED, nothing posted, no tag burned) when that
+        floor is zero. A full long close passes ``exact_qty`` — the exact
+        remaining position qty, already increment-aligned — which is sent
+        as-is, never floored, so the position closes completely.
         """
+        sell_qty = None
+        if side == "sell":
+            if exact_qty is not None:
+                sell_qty = Decimal(str(exact_qty))
+            else:
+                sell_qty = floor_sell_qty(name, notional / mark)
+            if sell_qty <= 0:
+                log(f"skipping sell {symbol_for(name)} "
+                    f"notional=${notional:,.2f}: qty floors to zero at "
+                    f"increment {QTY_INCREMENTS.get(name)}; "
+                    "continuing tick")
+                return ORDER_SKIPPED
+
         if self.dry_run:
-            qty_note = (f" qty={exact_qty:.6f}" if exact_qty is not None
-                        else f" qty~{notional / mark:.6f}" if side == "sell"
-                        else "")
+            qty_note = (f" qty={format_qty(sell_qty)}"
+                        if sell_qty is not None else "")
             log(f"DRY-RUN {side} {symbol_for(name)} "
                 f"notional=${notional:,.2f}{qty_note}")
             return ORDER_SENT
@@ -305,8 +380,7 @@ class Bot:
         if side == "buy":
             payload["notional"] = f"{notional:.2f}"
         else:
-            qty = exact_qty if exact_qty is not None else notional / mark
-            payload["qty"] = f"{qty:.6f}"
+            payload["qty"] = format_qty(sell_qty)
 
         try:
             result = self.client.post_order(payload)
@@ -359,9 +433,10 @@ class Bot:
         Reduction/close slices go first, then open/add slices. Each slice is
         at most MAX_SLICE_NOTIONAL. Returns an ORDER_* outcome: ORDER_SENT
         when the name reached its target, ORDER_REJECTED when the server
-        refused an order for this name (remaining slices for the name are
-        skipped, but the tick continues with the next name), ORDER_STOP
-        when the tick's remaining orders must stop.
+        refused an order for this name and ORDER_SKIPPED when a sell qty
+        floored to zero (remaining slices for the name are skipped either
+        way, but the tick continues with the next name), ORDER_STOP when
+        the tick's remaining orders must stop.
         """
         delta = target - current
         if abs(delta) < 1.0:
@@ -371,7 +446,9 @@ class Bot:
         reduce_amount = 0.0
         if current != 0 and (delta > 0) != (current > 0):
             reduce_amount = min(abs(delta), abs(current))
-        remaining_qty = abs(current_qty)
+        # Decimal so the final full-close slice can send the exact
+        # remaining qty with no float dust.
+        remaining_qty = Decimal(str(abs(current_qty)))
         left = reduce_amount
         while left > 0.01:
             slice_notional = min(left, MAX_SLICE_NOTIONAL)
@@ -382,12 +459,18 @@ class Bot:
                 outcome = self._send_order(name, "sell", slice_notional,
                                            mark, exact_qty=exact)
                 if outcome != ORDER_SENT:
-                    # Rejected or unconfirmed: do not send further slices
-                    # for this name, and never proceed to the open phase
-                    # on top of a position we failed to reduce.
+                    # Rejected, skipped or unconfirmed: do not send
+                    # further slices for this name, and never proceed to
+                    # the open phase on top of a position we failed to
+                    # reduce.
                     return outcome
+                # Subtract the qty actually sent — the increment-floored
+                # qty, not slice_notional / mark — so the final
+                # full-close slice's exact qty is the true remainder
+                # and never overshoots the position.
                 remaining_qty -= (exact if exact is not None
-                                  else slice_notional / mark)
+                                  else floor_sell_qty(
+                                      name, slice_notional / mark))
             else:            # buy to close/reduce a short
                 outcome = self._send_order(name, "buy", slice_notional, mark)
                 if outcome != ORDER_SENT:
@@ -406,8 +489,8 @@ class Bot:
             outcome = self._send_order(name, side, slice_notional, mark)
             if outcome != ORDER_SENT:
                 # Record the entry only if at least one slice actually
-                # landed; a fully rejected open must not leave a phantom
-                # entry price for a position that does not exist.
+                # landed; a fully rejected/skipped open must not leave a
+                # phantom entry price for a position that does not exist.
                 if opened_any:
                     self._record_entry(name, current, target, mark)
                 return outcome
@@ -549,9 +632,10 @@ class Bot:
                 plan.append((1, name, 0.0, target))
 
         # Closes/reductions first, then opens/adds. A confirmed HTTP 4xx
-        # rejection skips only that name; the tick continues with the next
-        # one. Only an unconfirmed connection error (or HTTP 5xx) stops
-        # the tick's remaining orders.
+        # rejection (or a sell qty flooring to zero) skips only that
+        # name; the tick continues with the next one. Only an
+        # unconfirmed connection error (or HTTP 5xx) stops the tick's
+        # remaining orders.
         for _phase, name, current, target in sorted(plan):
             pos = positions.get(name, {"qty": 0.0})
             outcome = self._trade_toward(name, current, target,
